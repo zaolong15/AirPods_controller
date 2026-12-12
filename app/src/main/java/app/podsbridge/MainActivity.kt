@@ -19,6 +19,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -69,7 +72,7 @@ import app.podsbridge.media.MediaListener
 import app.podsbridge.media.MediaStore
 import app.podsbridge.shizuku.PrivilegedBluetooth
 import app.podsbridge.shizuku.ShizukuBridge
-import app.podsbridge.ui.PodsTheme
+import app.podsbridge.ui.*
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
@@ -87,7 +90,9 @@ private fun hasPerm(ctx: Context, p: String) = ContextCompat.checkSelfPermission
 @Composable
 private fun App() {
     val ctx = LocalContext.current
+    val p = LocalPalette.current
     var tab by remember { mutableIntStateOf(0) }
+    var playerOpen by remember { mutableStateOf(false) }
     var granted by remember { mutableStateOf(hasPerm(ctx, Manifest.permission.BLUETOOTH_CONNECT)) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         granted = hasPerm(ctx, Manifest.permission.BLUETOOTH_CONNECT)
@@ -100,31 +105,48 @@ private fun App() {
             launcher.launch(list.toTypedArray())
         }
     }
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        bottomBar = {
-            NavigationBar {
-                listOf("控制", "音效", "头部", "诊断").forEachIndexed { i, label ->
-                    NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = { Text(label.take(1)) }, label = { Text(label) })
+
+    // 「正在播放」是独立全屏页面：打开时整个窗口只剩它，底部导航一并隐藏。
+    if (playerOpen) {
+        NowPlayingScreen(onClose = { playerOpen = false })
+        return
+    }
+
+    PodsBackground {
+        Scaffold(
+            containerColor = Color.Transparent,
+            bottomBar = {
+                GlassTabBar(
+                    labels = listOf("控制", "音效", "头部", "诊断"),
+                    selected = tab,
+                    onSelect = { tab = it }
+                )
+            }
+        ) { pad ->
+            Column(
+                Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (!granted) {
+                    GlassSection("需要授权") {
+                        Text("需要「附近的设备」权限才能连接 AirPods", color = p.textPrimary, fontSize = 13.sp)
+                        GlassButton(
+                            text = "授予权限",
+                            primary = true,
+                            onClick = {
+                                launcher.launch(
+                                    arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+                                )
+                            }
+                        )
+                    }
                 }
-            }
-        }
-    ) { pad ->
-        Column(
-            Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (!granted) {
-                Card { Column(Modifier.padding(16.dp)) {
-                    Text("需要「附近的设备」权限才能连接 AirPods")
-                    Button(onClick = { launcher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)) }) { Text("授予权限") }
-                } }
-            }
-            when (tab) {
-                0 -> ControlTab()
-                1 -> EffectsTab()
-                2 -> HeadTab()
-                else -> DiagTab()
+                when (tab) {
+                    0 -> ControlTab(onOpenPlayer = { playerOpen = true })
+                    1 -> EffectsTab()
+                    2 -> HeadTab()
+                    else -> DiagTab()
+                }
             }
         }
     }
@@ -146,20 +168,17 @@ private fun startPods(ctx: Context, action: String, addr: String? = null) {
     ContextCompat.startForegroundService(ctx, i)
 }
 
+/** 所有分区卡片统一走玻璃容器；保留原签名，调用处无需改动。 */
 @Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-            content()
-        }
-    }
+    GlassSection(title) { content() }
 }
 
 @Composable
 private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val p = LocalPalette.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, Modifier.weight(1f))
+        Text(label, Modifier.weight(1f), color = p.textPrimary, fontSize = 13.sp)
         Switch(checked = checked, onCheckedChange = onChange)
     }
 }
@@ -167,8 +186,9 @@ private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
 /** 0–100 的耳机端参数滑杆：拖动时只改本地值，松手才下发，避免刷包。 */
 @Composable
 private fun LabeledSlider(label: String, value: Int, enabled: Boolean, onChange: (Int) -> Unit) {
+    val p = LocalPalette.current
     var v by remember(value) { mutableStateOf(value.toFloat()) }
-    Text("$label：${v.toInt()}", fontSize = 12.sp)
+    Text("$label：${v.toInt()}", fontSize = 12.sp, color = p.textSecondary)
     Slider(
         value = v,
         onValueChange = { v = it },
@@ -180,107 +200,86 @@ private fun LabeledSlider(label: String, value: Int, enabled: Boolean, onChange:
 
 @Composable
 private fun BatteryRow(label: String, b: Battery?) {
+    val p = LocalPalette.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(label, Modifier.padding(end = 4.dp))
+        Text(label, Modifier.padding(end = 4.dp), color = p.textSecondary, fontSize = 13.sp)
         LinearProgressIndicator(progress = { (b?.level ?: 0) / 100f }, modifier = Modifier.weight(1f))
-        Text(if (b == null) "--" else "${b.level}%" + if (b.charge == Charge.CHARGING) " ⚡" else "")
+        Text(
+            if (b == null) "--" else "${b.level}%" + if (b.charge == Charge.CHARGING) " ⚡" else "",
+            color = p.textPrimary,
+            fontSize = 13.sp
+        )
     }
-}
-
-private fun fmtTime(ms: Long): String {
-    if (ms <= 0L) return "0:00"
-    val total = ms / 1000
-    return "%d:%02d".format(total / 60, total % 60)
 }
 
 /**
- * 正在播放。进度靠「上次读到的位置 + 经过时间」插值，暂停时不走表；
- * 主题色由 MediaStore 里的封面主色驱动，这里只负责展示。
+ * 「正在播放」入口行。完整界面是独立的全屏页面，点这里打开；
+ * 这一行只保留封面、标题和状态摘要。
  */
 @Composable
-private fun NowPlayingCard() {
-    val ctx = LocalContext.current
+private fun NowPlayingEntry(onOpen: () -> Unit) {
+    val p = LocalPalette.current
     val np by MediaStore.state.collectAsState()
     val listenerReady by MediaStore.listenerConnected.collectAsState()
-    var now by remember { mutableStateOf(System.currentTimeMillis()) }
-
-    LaunchedEffect(np.playing, np.positionMs) {
-        while (np.playing) {
-            now = System.currentTimeMillis()
-            delay(500)
-        }
-        now = System.currentTimeMillis()
-    }
-
-    SectionCard("正在播放") {
-        if (!np.hasMedia) {
-            Text(
-                if (listenerReady) "当前没有媒体在播放。"
-                else "未授予「通知使用权」，读不到系统媒体会话。",
-                fontSize = 12.sp
+    val shape = RoundedCornerShape(22.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.05f))
+                )
             )
-            if (!listenerReady) {
-                OutlinedButton(onClick = {
-                    ctx.startActivity(
-                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }) { Text("去授权") }
-            }
-            return@SectionCard
+            .border(1.dp, Color.White.copy(alpha = 0.22f), shape)
+            .clickable(onClick = onOpen)
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        val art = np.art
+        if (art != null) {
+            Image(
+                bitmap = art,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(52.dp).clip(RoundedCornerShape(10.dp))
+            )
+        } else {
+            Box(
+                Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.12f))
+            )
         }
-
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            val art = np.art
-            if (art != null) {
-                Image(
-                    bitmap = art,
-                    contentDescription = "专辑封面",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp))
-                )
-            } else {
-                Box(
-                    Modifier.size(64.dp).clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer)
-                )
-            }
-            Column(Modifier.weight(1f)) {
-                Text(np.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                Text(
-                    np.artist.ifEmpty { np.source },
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+        Column(Modifier.weight(1f)) {
+            Text(
+                np.title.ifEmpty { "正在播放" },
+                color = p.textPrimary,
+                fontSize = 15.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                np.artist.ifEmpty { if (listenerReady) "当前没有媒体" else "需授予通知使用权" },
+                color = p.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-
-        val pos = np.positionAt(now)
-        LinearProgressIndicator(
-            progress = { if (np.durationMs > 0) (pos.toFloat() / np.durationMs).coerceIn(0f, 1f) else 0f },
-            modifier = Modifier.fillMaxWidth()
-        )
-        Text("${fmtTime(pos)} / ${fmtTime(np.durationMs)}", fontSize = 11.sp)
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(onClick = { MediaListener.prev() }, modifier = Modifier.weight(1f)) { Text("上一首") }
-            Button(onClick = { MediaListener.toggle() }, modifier = Modifier.weight(1f)) {
-                Text(if (np.playing) "暂停" else "继续")
-            }
-            OutlinedButton(onClick = { MediaListener.next() }, modifier = Modifier.weight(1f)) { Text("下一首") }
-        }
+        Text("打开", color = p.accent, fontSize = 13.sp)
     }
 }
 
 @Composable
-private fun ControlTab() {
+private fun ControlTab(onOpenPlayer: () -> Unit) {
     val ctx = LocalContext.current
     val ui by PodsStore.state.collectAsState()
     var ringing by remember { mutableStateOf(false) }
 
-    NowPlayingCard()
+    NowPlayingEntry(onOpen = onOpenPlayer)
 
     SectionCard(ui.deviceName.ifEmpty { "AirPods" }) {
         Text(ui.status)
