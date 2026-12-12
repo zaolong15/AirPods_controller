@@ -17,13 +17,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -39,8 +44,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -49,39 +52,32 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import app.podsbridge.aap.*
 import app.podsbridge.audio.Effects
-
-private val WarmLight = lightColorScheme(
-    primary = Color(0xFFB4532A), onPrimary = Color.White,
-    primaryContainer = Color(0xFFFFDBCD), onPrimaryContainer = Color(0xFF3B1100),
-    secondaryContainer = Color(0xFFF3DED5),
-    background = Color(0xFFFDF2EC), onBackground = Color(0xFF3B2A22),
-    surface = Color(0xFFFFF8F4), onSurface = Color(0xFF3B2A22),
-    surfaceVariant = Color(0xFFF3DED5), onSurfaceVariant = Color(0xFF52443D),
-)
-private val WarmDark = darkColorScheme(
-    primary = Color(0xFFFFB59A), onPrimary = Color(0xFF5B1B00),
-    primaryContainer = Color(0xFF813A15), onPrimaryContainer = Color(0xFFFFDBCD),
-    background = Color(0xFF1F1612), onBackground = Color(0xFFF0DFD7),
-    surface = Color(0xFF281D18), onSurface = Color(0xFFF0DFD7),
-    surfaceVariant = Color(0xFF52443D), onSurfaceVariant = Color(0xFFD7C2B9),
-)
+import app.podsbridge.audio.Ringer
+import app.podsbridge.media.MediaListener
+import app.podsbridge.media.MediaStore
+import app.podsbridge.shizuku.PrivilegedBluetooth
+import app.podsbridge.shizuku.ShizukuBridge
+import app.podsbridge.ui.PodsTheme
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) WarmDark else WarmLight) { App() }
+            PodsTheme { App() }
         }
     }
 }
@@ -168,6 +164,20 @@ private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
     }
 }
 
+/** 0–100 的耳机端参数滑杆：拖动时只改本地值，松手才下发，避免刷包。 */
+@Composable
+private fun LabeledSlider(label: String, value: Int, enabled: Boolean, onChange: (Int) -> Unit) {
+    var v by remember(value) { mutableStateOf(value.toFloat()) }
+    Text("$label：${v.toInt()}", fontSize = 12.sp)
+    Slider(
+        value = v,
+        onValueChange = { v = it },
+        valueRange = 0f..100f,
+        enabled = enabled,
+        onValueChangeFinished = { onChange(v.toInt()) }
+    )
+}
+
 @Composable
 private fun BatteryRow(label: String, b: Battery?) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -177,10 +187,100 @@ private fun BatteryRow(label: String, b: Battery?) {
     }
 }
 
+private fun fmtTime(ms: Long): String {
+    if (ms <= 0L) return "0:00"
+    val total = ms / 1000
+    return "%d:%02d".format(total / 60, total % 60)
+}
+
+/**
+ * 正在播放。进度靠「上次读到的位置 + 经过时间」插值，暂停时不走表；
+ * 主题色由 MediaStore 里的封面主色驱动，这里只负责展示。
+ */
+@Composable
+private fun NowPlayingCard() {
+    val ctx = LocalContext.current
+    val np by MediaStore.state.collectAsState()
+    val listenerReady by MediaStore.listenerConnected.collectAsState()
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(np.playing, np.positionMs) {
+        while (np.playing) {
+            now = System.currentTimeMillis()
+            delay(500)
+        }
+        now = System.currentTimeMillis()
+    }
+
+    SectionCard("正在播放") {
+        if (!np.hasMedia) {
+            Text(
+                if (listenerReady) "当前没有媒体在播放。"
+                else "未授予「通知使用权」，读不到系统媒体会话。",
+                fontSize = 12.sp
+            )
+            if (!listenerReady) {
+                OutlinedButton(onClick = {
+                    ctx.startActivity(
+                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }) { Text("去授权") }
+            }
+            return@SectionCard
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            val art = np.art
+            if (art != null) {
+                Image(
+                    bitmap = art,
+                    contentDescription = "专辑封面",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp))
+                )
+            } else {
+                Box(
+                    Modifier.size(64.dp).clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(np.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    np.artist.ifEmpty { np.source },
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        val pos = np.positionAt(now)
+        LinearProgressIndicator(
+            progress = { if (np.durationMs > 0) (pos.toFloat() / np.durationMs).coerceIn(0f, 1f) else 0f },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text("${fmtTime(pos)} / ${fmtTime(np.durationMs)}", fontSize = 11.sp)
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = { MediaListener.prev() }, modifier = Modifier.weight(1f)) { Text("上一首") }
+            Button(onClick = { MediaListener.toggle() }, modifier = Modifier.weight(1f)) {
+                Text(if (np.playing) "暂停" else "继续")
+            }
+            OutlinedButton(onClick = { MediaListener.next() }, modifier = Modifier.weight(1f)) { Text("下一首") }
+        }
+    }
+}
+
 @Composable
 private fun ControlTab() {
     val ctx = LocalContext.current
     val ui by PodsStore.state.collectAsState()
+    var ringing by remember { mutableStateOf(false) }
+
+    NowPlayingCard()
 
     SectionCard(ui.deviceName.ifEmpty { "AirPods" }) {
         Text(ui.status)
@@ -194,6 +294,9 @@ private fun ControlTab() {
             if (ui.connected || ui.connecting) {
                 OutlinedButton(onClick = { startPods(ctx, PodsService.ACTION_DISCONNECT) }) { Text("断开") }
             }
+            OutlinedButton(onClick = {
+                if (ringing) { Ringer.stop(); ringing = false } else { Ringer.start(); ringing = true }
+            }) { Text(if (ringing) "停止响铃" else "响铃定位") }
         }
     }
 
@@ -234,6 +337,49 @@ private fun ControlTab() {
         ToggleRow("对话感知（AirPods 端）", ui.convAware == true) { if (ui.connected) PodsController.setConvAware(it) }
     }
 
+    SectionCard("耳机调节 / 通透细调") {
+        Text(
+            "增音、音调、平衡通过 AAP 控制项 0x33 下发；「降低环境噪声」与「自我声音增音」走 ATT 通道，本版本尚未接入。",
+            fontSize = 11.sp
+        )
+        LabeledSlider("增音", ui.assistAmp, ui.connected) { PodsController.setAssist(it, ui.assistTone, ui.assistBalance) }
+        LabeledSlider("音调", ui.assistTone, ui.connected) { PodsController.setAssist(ui.assistAmp, it, ui.assistBalance) }
+        LabeledSlider("平衡", ui.assistBalance, ui.connected) { PodsController.setAssist(ui.assistAmp, ui.assistTone, it) }
+    }
+
+    SectionCard("触控") {
+        Text("长按耳机柄的动作", fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AapCtl.CLICK_HOLD_LABELS.forEachIndexed { i, label ->
+                FilterChip(
+                    selected = ui.clickHold == i,
+                    enabled = ui.connected,
+                    onClick = { PodsController.setClickHold(i) },
+                    label = { Text(label) }
+                )
+            }
+        }
+        Text("取值顺序按 Apple 设置页推断，耳机回包后选中项会自动纠正。", fontSize = 11.sp)
+    }
+
+    SectionCard("听力保护") {
+        ToggleRow("降低高音量 / 听力保护", ui.hearingProtect) {
+            if (ui.connected) PodsController.setHearingProtect(it)
+        }
+        Text("上限等级：${if (ui.ppeCap == 0) "未设置" else "档 ${ui.ppeCap}"}", fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(1, 2, 3).forEach { lv ->
+                FilterChip(
+                    selected = ui.ppeCap == lv,
+                    enabled = ui.connected,
+                    onClick = { PodsController.setPpeCap(lv) },
+                    label = { Text("档 $lv") }
+                )
+            }
+        }
+        Text("Pro 3 的 EN 352 保护把上限压到 82 dBA；这里下发的是耳机端等级，具体分贝由固件决定。", fontSize = 11.sp)
+    }
+
     SectionCard("自动化") {
         ToggleRow("摘下耳机自动暂停 / 戴上恢复", ui.autoPause) { v -> PodsStore.setting { it.copy(autoPause = v) } }
         ToggleRow("摘下任意一只就暂停", ui.pauseOnAnyRemoval) { v -> PodsStore.setting { it.copy(pauseOnAnyRemoval = v) } }
@@ -259,6 +405,7 @@ private fun ControlTab() {
 private fun EffectsTab() {
     val ctx = LocalContext.current
     val fx by Effects.ui.collectAsState()
+    val ui by PodsStore.state.collectAsState()
 
     SectionCard("均衡器 / 音效") {
         ToggleRow("启用", fx.enabled) { Effects.setEnabled(it) }
@@ -280,6 +427,16 @@ private fun EffectsTab() {
         Slider(value = fx.bass.toFloat(), onValueChange = { Effects.setBass(it.toInt()) }, valueRange = 0f..1000f)
         Text("虚拟环绕：${fx.virt / 10}%", fontSize = 12.sp)
         Slider(value = fx.virt.toFloat(), onValueChange = { Effects.setVirt(it.toInt()) }, valueRange = 0f..1000f)
+    }
+
+    SectionCard("耳机端均衡器") {
+        ToggleRow("启用（写入耳机，对所有播放器生效）", ui.eqOn) {
+            PodsController.setEq(it, ui.eqLow, ui.eqMid, ui.eqHigh)
+        }
+        LabeledSlider("低频", ui.eqLow, ui.connected) { PodsController.setEq(ui.eqOn, it, ui.eqMid, ui.eqHigh) }
+        LabeledSlider("中频", ui.eqMid, ui.connected) { PodsController.setEq(ui.eqOn, ui.eqLow, it, ui.eqHigh) }
+        LabeledSlider("高频", ui.eqHigh, ui.connected) { PodsController.setEq(ui.eqOn, ui.eqLow, ui.eqMid, it) }
+        Text("与上方系统级 EQ 是两套：这里改的是耳机内部 EQ（opcode 0x63），对所有播放器生效。", fontSize = 11.sp)
     }
 
     SectionCard("系统空间音频状态（只读）") {
@@ -320,8 +477,30 @@ private fun HeadTab() {
             else -> "已收到传感器数据 · 最近更新 $receivedAt"
         }
         Text(trackingStatus, fontSize = 12.sp)
-        Text(if (h == null) "朝向与加速度：等待数据" else
-            "朝向 1/2/3：${h.o1} / ${h.o2} / ${h.o3}\n加速度 水平/垂直：${h.ax} / ${h.ay}")
+        fun f(v: Int) = "%.2f".format(v / 1000f)
+        Text(
+            if (h == null) "朝向与加速度：等待数据"
+            else "朝向 1/2/3：${f(h.o1)} / ${f(h.o2)} / ${f(h.o3)}\n加速度 水平/垂直：${f(h.ax)} / ${f(h.ay)}"
+        )
+        if (ui.headRaw.isNotEmpty()) {
+            Text("最近一帧 0x0017：${ui.headRaw.take(160)}", fontSize = 10.sp)
+            OutlinedButton(onClick = {
+                val fields = Aap.parseHeadFields(ui.headRaw)
+                val map = fields?.let { HeadCodec.calibrate(it) }
+                PodsStore.log(
+                    if (map == null) "字段校准失败：这一帧解不出 3 个以上数值字段"
+                    else "已固化头部字段映射 ${map.encode()}（o1,o2,o3,ax,ay）"
+                )
+            }) { Text("校准字段映射") }
+        }
+    }
+
+    SectionCard("心率（Pro 3）") {
+        ToggleRow("开启心率传感", ui.hrm) { if (ui.connected) PodsController.setHrm(it) }
+        Text(
+            "开关通过 AAP 控制项 0x30 下发。心率数据流的 opcode 尚未确认，开启后只会把未知帧写进诊断日志。",
+            fontSize = 11.sp
+        )
     }
 
     SectionCard("点头 / 摇头手势（实验）") {
@@ -356,6 +535,51 @@ private fun DiagTab() {
         ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("log", text))
     }
     SectionCard("设备信息") { Text(info, fontSize = 12.sp) }
+    SectionCard("Shizuku 特权通道") {
+        val self = remember { SelfCheck.run() }
+        Text("状态：${ShizukuBridge.state().label}　L2CAP：${PrivilegedBluetooth.capabilityLabel()}", fontSize = 12.sp)
+        Text(
+            "当前通道：${ui.transport.label}" + if (ui.transportDegraded) "（降级运行：Shizuku 已断开，会话仍在跑）" else "",
+            fontSize = 12.sp
+        )
+        Text("启动自检：${self.summary}", fontSize = 11.sp)
+        Text(
+            "授权后可做三件事：以 shell 身份建立 L2CAP（越过 BLUETOOTH_PRIVILEGED 检查）、静默授予蓝牙权限、把本 App 加进 doze 白名单。",
+            fontSize = 11.sp
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                ShizukuBridge.requestPermission(1001) { ok ->
+                    PodsStore.update { it.copy(shizuku = ShizukuBridge.state().label) }
+                    PodsStore.log(if (ok) "Shizuku 授权成功" else "Shizuku 授权未通过")
+                }
+            }) { Text("授权") }
+            OutlinedButton(onClick = {
+                Thread {
+                    // 只静默授予蓝牙两项：它们决定了「能不能用」。
+                    // 电话权限涉及来电接管，仍走系统弹窗由用户自己点，避免用 shell 绕过知情。
+                    val perms = listOf(
+                        Manifest.permission.BLUETOOTH_CONNECT,
+                        Manifest.permission.BLUETOOTH_SCAN
+                    )
+                    val failed = ShizukuBridge.grantRuntime(ctx.packageName, perms)
+                    // 命令没报错不等于真的授予了，必须回查系统状态。
+                    val stillMissing = perms.filter {
+                        ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED
+                    }
+                    PodsStore.log(
+                        "静默授权：命令失败 ${failed.size} 项，回查仍缺 " +
+                            stillMissing.joinToString().ifEmpty { "无" }
+                    )
+                    PodsStore.update { it.copy(shizuku = ShizukuBridge.state().label) }
+                }.start()
+            }) { Text("授予蓝牙权限") }
+        }
+        OutlinedButton(onClick = {
+            PrivilegedBluetooth.resetCapability()
+            PodsStore.log("已重置 Shizuku 通道探测缓存，下次连接会重新尝试")
+        }) { Text("重置通道探测缓存") }
+    }
     SectionCard("连接日志") {
         Button(onClick = {
             val probe = AapLink { }.probe()

@@ -24,7 +24,13 @@ sealed interface AapEvent {
     data class CaEnabled(val on: Boolean) : AapEvent
     data class AdaptiveLvl(val level: Int) : AapEvent
     data class Metadata(val meta: Meta) : AapEvent
-    data class Head(val sample: HeadSample) : AapEvent
+    data class Head(val sample: HeadSample, val raw: String = "") : AapEvent
+    /** 0x0017 收到了但解不出字段：原样保留整帧，供诊断页定位字段号。 */
+    data class HeadRaw(val hex: String) : AapEvent
+    /** 通用控制回包：id 见 AapCtl，values 最多 4 字节。 */
+    data class Ctl(val id: Int, val values: List<Int>) : AapEvent
+    /** 耳机端自定义均衡器回包（opcode 0x63）。 */
+    data class CustomEq(val on: Boolean, val low: Int, val mid: Int, val high: Int) : AapEvent
     data class Other(val opcode: Int, val hex: String) : AapEvent
 }
 
@@ -55,7 +61,6 @@ object Aap {
     }
 
     private fun u(x: Byte) = x.toInt() and 0xFF
-    private fun s16(b: ByteArray, i: Int) = ((u(b[i + 1]) shl 8) or u(b[i])).toShort().toInt()
     fun hex(b: ByteArray) = b.joinToString(" ") { "%02X".format(it) }
 
     private fun ear(x: Byte) = when (u(x)) {
@@ -76,23 +81,101 @@ object Aap {
             0x0009 -> parseControl(b)
             0x004B -> if (b.size >= 10) AapEvent.CaLevel(u(b[9])) else null
             0x001D -> parseMeta(b)
-            0x0017 -> if (b.size >= 70 && u(b[8]) == 0x10)
-                AapEvent.Head(HeadSample(s16(b, 43), s16(b, 45), s16(b, 47), s16(b, 51), s16(b, 53)))
-            else AapEvent.Other(op, hex(b.copyOf(minOf(b.size, 32))))
+            0x0017 -> parseHead(b)
+            0x0063 -> parseCustomEq(b)
             else -> AapEvent.Other(op, hex(b.copyOf(minOf(b.size, 32))))
         }
+    }
+
+    /**
+     * 0x0017 的载荷是 protobuf，长度与偏移都随数值大小漂移，不能按固定下标读。
+     * 子头长度没有文档，因此从 6/8/10/12 四个候选起点各试一次 protobuf 解码，
+     * 第一个能解出 ≥3 个数值字段的起点即认为正确。
+     */
+    private fun parseHead(b: ByteArray): AapEvent {
+        for (start in intArrayOf(6, 8, 10, 12)) {
+            if (start >= b.size) continue
+            val fields = ProtoReader(b, start).readAll()
+            if (fields.size < 3) continue
+            val sample = HeadCodec.decode(fields) ?: continue
+            return AapEvent.Head(sample, HeadCodec.describe(fields))
+        }
+        return AapEvent.HeadRaw(hex(b))
+    }
+
+    fun unhex(s: String): ByteArray =
+        s.trim().split(Regex("\\s+")).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
+
+    /** 从一帧 0x0017 的十六进制原文里还原字段表，供「校准字段映射」使用。 */
+    fun parseHeadFields(hexStr: String): List<ProtoReader.Field>? {
+        val bytes = unhex(hexStr)
+        for (start in intArrayOf(6, 8, 10, 12)) {
+            if (start >= bytes.size) continue
+            val f = ProtoReader(bytes, start).readAll()
+            if (f.size >= 3) return f
+        }
+        return null
+    }
+
+    /** 已知 opcode：用于判断缓冲区里某个位置是否真的是一个包的起点，降低误切分。 */
+    private val KNOWN_OPS = setOf(
+        0x0001, 0x0004, 0x0006, 0x0009, 0x000D, 0x000F,
+        0x0017, 0x001A, 0x001D, 0x0028, 0x002E, 0x004B, 0x0063
+    )
+
+    private fun headerAt(b: ByteArray, i: Int): Boolean =
+        i + 5 < b.size &&
+            b[i].toInt() == 4 && b[i + 1].toInt() == 0 &&
+            b[i + 2].toInt() == 4 && b[i + 3].toInt() == 0 &&
+            (u(b[i + 4]) or (u(b[i + 5]) shl 8)) in KNOWN_OPS
+
+    /**
+     * 一次 read 可能带回多个包（L2CAP 缓冲区合并），旧实现只解第一个、其余整段丢弃。
+     * 这里按包头切分并逐个解析；找不到下一个包头就整段当作一个包。
+     */
+    fun parseAll(b: ByteArray): List<AapEvent> {
+        if (b.size < 6) return emptyList()
+        val out = ArrayList<AapEvent>(2)
+        var start = 0
+        while (start + 6 <= b.size) {
+            var next = -1
+            var i = start + 1
+            while (i + 5 < b.size) {
+                if (headerAt(b, i)) { next = i; break }
+                i++
+            }
+            val end = if (next < 0) b.size else next
+            parse(b.copyOfRange(start, end))?.let { out.add(it) }
+            if (next < 0) break
+            start = next
+        }
+        return out
     }
 
     private fun parseControl(b: ByteArray): AapEvent? {
         if (b.size < 8) return null
         val id = u(b[6])
-        val v = u(b[7])
+        fun at(i: Int) = if (7 + i < b.size) u(b[7 + i]) else 0
+        val v = at(0)
         return when (id) {
             0x0D -> AapEvent.Noise(NoiseMode.from(v), v)
             0x28 -> AapEvent.CaEnabled(v == 1)
             0x2E -> AapEvent.AdaptiveLvl(v.coerceIn(0, 100))
+            0x16, 0x30, 0x37, 0x38 -> AapEvent.Ctl(id, listOf(v))
+            0x33 -> AapEvent.Ctl(id, listOf(at(0), at(1), at(2), at(3)))
             else -> AapEvent.Other(0x0009, hex(b))
         }
+    }
+
+    /** 0x63：`04 00 04 00 63 00 05 00 01 <state> <low> <mid> <high>`。 */
+    private fun parseCustomEq(b: ByteArray): AapEvent? {
+        if (b.size < 13) return null
+        return AapEvent.CustomEq(
+            on = u(b[9]) == 2,
+            low = u(b[10]).coerceIn(0, 100),
+            mid = u(b[11]).coerceIn(0, 100),
+            high = u(b[12]).coerceIn(0, 100)
+        )
     }
 
     private fun parseBattery(b: ByteArray): AapEvent? {

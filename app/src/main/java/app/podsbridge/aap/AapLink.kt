@@ -5,6 +5,8 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.os.ParcelUuid
 import org.lsposed.hiddenapibypass.HiddenApiBypass
+import app.podsbridge.shizuku.PrivilegedBluetooth
+import app.podsbridge.shizuku.ShizukuBridge
 import java.io.OutputStream
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.Executors
@@ -24,6 +26,16 @@ class AapLink(private val log: (String) -> Unit) {
     var onClosed: (String) -> Unit = {}
 
     val isConnected: Boolean get() = socket?.isConnected == true
+
+    /** 本次连接实际走通的通道，供通知与诊断页展示。 */
+    @Volatile var transport: Transport = Transport.NONE
+        private set
+
+    /** 握手后是否收到过至少一个回包。建链成功 ≠ 通道可用。 */
+    @Volatile var verified: Boolean = false
+        private set
+
+    @Volatile private var firstEventAt = 0L
 
     private fun unlockHiddenApi() {
         runCatching { HiddenApiBypass.addHiddenApiExemptions("L") }
@@ -53,14 +65,23 @@ class AapLink(private val log: (String) -> Unit) {
     fun connect(device: BluetoothDevice): Boolean {
         close()
         closing = false
+        firstEventAt = 0L
+        verified = false
+        transport = Transport.NONE
         val thisGeneration = generation
         unlockHiddenApi()
-        val strategies = listOf<Pair<String, () -> BluetoothSocket>>(
-            "隐藏构造器 L2CAP 加密（Android 16 MITM）" to { ctor(device, true, mitm = true) },
-            "隐藏构造器 L2CAP 加密" to { ctor(device, true) },
-            "隐藏构造器 L2CAP 不加密" to { ctor(device, false) },
+        val strategies = listOf<Triple<String, Transport, () -> BluetoothSocket>>(
+            Triple("Shizuku 特权通道（shell 身份建 L2CAP）", Transport.SHIZUKU) {
+                PrivilegedBluetooth.openL2cap(device, Aap.PSM)
+                    ?: throw IllegalStateException("Shizuku 通道不可用")
+            },
+            Triple("隐藏构造器 L2CAP 加密（Android 16 MITM）", Transport.REFLECTION) {
+                ctor(device, true, mitm = true)
+            },
+            Triple("隐藏构造器 L2CAP 加密", Transport.REFLECTION) { ctor(device, true) },
+            Triple("隐藏构造器 L2CAP 不加密", Transport.REFLECTION) { ctor(device, false) },
         )
-        for ((name, make) in strategies) {
+        for ((name, path, make) in strategies) {
             var current: BluetoothSocket? = null
             val t0 = System.currentTimeMillis()
             val watchdog = timer.schedule(Runnable {
@@ -75,9 +96,19 @@ class AapLink(private val log: (String) -> Unit) {
                 watchdog.cancel(false)
                 socket = sock
                 out = sock.outputStream
-                log("✓ $name 连接成功（经典蓝牙 L2CAP PSM 0x%04X）".format(Aap.PSM))
                 startReader(sock, thisGeneration)
                 handshake()
+                // 建链成功不代表通道可用：等一个回包，等到才算这条通道真的活了。
+                val confirmed = verify(2200)
+                verified = confirmed
+                transport = path
+                if (path == Transport.SHIZUKU) {
+                    if (confirmed) PrivilegedBluetooth.markVerified() else PrivilegedBluetooth.markUnverified()
+                }
+                log(
+                    if (confirmed) "✓ $name 连接成功（PSM 0x%04X，通道已确认）".format(Aap.PSM)
+                    else "△ $name 已建链，但 2.2s 内没有任何回包，通道未确认"
+                )
                 return true
             } catch (t: Throwable) {
                 watchdog.cancel(false)
@@ -85,6 +116,16 @@ class AapLink(private val log: (String) -> Unit) {
                 log("✗ $name（${System.currentTimeMillis() - t0}ms）: ${c.javaClass.simpleName}: ${c.message}")
                 runCatching { current?.close() }
             }
+        }
+        return false
+    }
+
+    /** 阻塞等待首个回包；在连接线程上调用。 */
+    private fun verify(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (firstEventAt > 0L) return true
+            Thread.sleep(40)
         }
         return false
     }
@@ -119,7 +160,10 @@ class AapLink(private val log: (String) -> Unit) {
                     val n = inp.read(buf)
                     if (n < 0) break
                     if (n == 0) continue
-                    Aap.parse(buf.copyOf(n))?.let(onEvent)
+                    for (ev in Aap.parseAll(buf.copyOf(n))) {
+                        if (firstEventAt == 0L) firstEventAt = System.currentTimeMillis()
+                        onEvent(ev)
+                    }
                 }
                 if (!closing && generation == thisGeneration) onClosed("对端关闭了连接")
             } catch (t: Throwable) {
@@ -162,6 +206,10 @@ class AapLink(private val log: (String) -> Unit) {
                 BluetoothDevice::class.java.declaredMethods.filter { it.name.contains("l2cap", true) }
                     .forEach { appendLine(it.toString()) }
             }.onFailure { appendLine("失败: ${it.message}") }
+            appendLine("== Shizuku ==")
+            appendLine("状态：${ShizukuBridge.state().label}")
+            appendLine("特权通道：${PrivilegedBluetooth.capabilityLabel()}")
+            appendLine(runCatching { PrivilegedBluetooth.probe() }.getOrElse { "探测失败：${it.message}" })
         }
     }
 }

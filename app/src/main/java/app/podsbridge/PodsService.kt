@@ -30,6 +30,7 @@ import androidx.core.content.IntentCompat
 import app.podsbridge.aap.*
 import app.podsbridge.audio.Effects
 import app.podsbridge.ble.BleBattery
+import app.podsbridge.shizuku.ShizukuBridge
 import java.util.concurrent.Executors
 import kotlin.math.max
 
@@ -74,7 +75,8 @@ class PodsService : Service() {
             restoreVolume()
             PodsStore.update {
                 it.copy(connected = false, connecting = false, status = "已断开：$reason", headTracking = false,
-                    head = null, headUpdatedAtMs = null)
+                    head = null, headUpdatedAtMs = null, battery = emptyMap(),
+                    transport = Transport.NONE, transportDegraded = false)
             }
             updateScan()
             refreshNotif()
@@ -82,6 +84,7 @@ class PodsService : Service() {
         PodsController.link = link
         Effects.register(this)
         registerCallListener()
+        PodsStore.update { it.copy(shizuku = ShizukuBridge.state().label) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -91,7 +94,8 @@ class PodsService : Service() {
                 link.close()
                 PodsStore.update {
                     it.copy(connected = false, connecting = false, status = "已断开", headTracking = false,
-                        head = null, headUpdatedAtMs = null)
+                        head = null, headUpdatedAtMs = null, battery = emptyMap(),
+                        transport = Transport.NONE, transportDegraded = false)
                 }
                 if (!PodsStore.state.value.standby) stopSelf() else { updateScan(); refreshNotif() }
             }
@@ -170,7 +174,10 @@ class PodsService : Service() {
         }
         val name = dev.name ?: "AirPods"
         registerCallListener()
-        PodsStore.update { it.copy(connecting = true, status = "连接中…", deviceName = name, deviceAddress = addr) }
+        PodsStore.update {
+            it.copy(connecting = true, status = "连接中…", deviceName = name, deviceAddress = addr,
+                shizuku = ShizukuBridge.state().label)
+        }
         refreshNotif()
         worker.execute {
             runCatching { adapter.cancelDiscovery() }
@@ -186,7 +193,13 @@ class PodsService : Service() {
             PodsStore.update {
                 it.copy(
                     connecting = false, connected = ok,
-                    status = if (ok) "已连接" else "AACP 连接失败（已切换到 BLE 电量兜底，详情见「诊断」页）"
+                    transport = if (ok) link.transport else Transport.NONE,
+                    transportDegraded = false,
+                    status = when {
+                        !ok -> "AACP 连接失败（已切换到 BLE 电量兜底，详情见「诊断」页）"
+                        link.verified -> "已连接 · ${link.transport.label}"
+                        else -> "已连接但未确认：2.2s 内没有回包"
+                    }
                 )
             }
             updateScan()
@@ -213,8 +226,40 @@ class PodsService : Service() {
             is AapEvent.CaEnabled -> PodsStore.update { it.copy(convAware = e.on) }
             is AapEvent.AdaptiveLvl -> PodsStore.update { it.copy(adaptiveLevel = e.level) }
             is AapEvent.Metadata -> PodsStore.update { it.copy(meta = e.meta) }
-            is AapEvent.Head -> onHead(e.sample)
+            is AapEvent.Head -> {
+                PodsStore.update { it.copy(headRaw = e.raw) }
+                onHead(e.sample)
+            }
+            is AapEvent.HeadRaw -> {
+                PodsStore.update { it.copy(headRaw = e.hex) }
+                if (PodsStore.state.value.head == null) {
+                    PodsStore.log("收到 0x0017 但未能解出字段，原帧已保存到「头部」页")
+                }
+            }
+            is AapEvent.Ctl -> onCtl(e)
+            is AapEvent.CustomEq -> PodsStore.update {
+                it.copy(eqOn = e.on, eqLow = e.low, eqMid = e.mid, eqHigh = e.high)
+            }
             is AapEvent.Other -> PodsStore.log("未识别包 op=0x%04X %s".format(e.opcode, e.hex))
+        }
+    }
+
+    /** 通用控制回包：把耳机确认后的值写回状态，顺带证明该控制项确实被支持。 */
+    private fun onCtl(e: AapEvent.Ctl) {
+        val v = e.values.firstOrNull() ?: 0
+        when (e.id) {
+            AapCtl.CLICK_HOLD -> PodsStore.update { it.copy(clickHold = v) }
+            AapCtl.PPE_TOGGLE -> PodsStore.update { it.copy(hearingProtect = v == 1) }
+            AapCtl.PPE_CAP -> PodsStore.update { it.copy(ppeCap = v) }
+            AapCtl.HRM -> PodsStore.update { it.copy(hrm = v == 1) }
+            AapCtl.HEARING_ASSIST -> PodsStore.update { st ->
+                st.copy(
+                    assistAmp = e.values.getOrElse(0) { st.assistAmp },
+                    assistTone = e.values.getOrElse(1) { st.assistTone },
+                    assistBalance = e.values.getOrElse(2) { st.assistBalance }
+                )
+            }
+            else -> PodsStore.log("控制回包 id=0x%02X %s".format(e.id, e.values.joinToString()))
         }
     }
 
@@ -311,7 +356,11 @@ class PodsService : Service() {
         }
         val hasBattery = ui.battery.isNotEmpty() || (!ui.connected && ui.ble != null)
         val text = when {
-            ui.connected || hasBattery -> "左 ${pct(Part.LEFT)}  右 ${pct(Part.RIGHT)}  盒 ${pct(Part.CASE)}" + if (ui.connected) " · ${ui.noise?.label ?: "—"}" else " · BLE"
+            ui.connected || hasBattery -> "左 ${pct(Part.LEFT)}  右 ${pct(Part.RIGHT)}  盒 ${pct(Part.CASE)}" +
+                if (ui.connected) {
+                    " · ${ui.noise?.label ?: "—"} · ${ui.transport.label}" +
+                        if (ui.transportDegraded) "（降级）" else ""
+                } else " · BLE"
             else -> ui.status
         }
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)

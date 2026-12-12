@@ -16,12 +16,31 @@ data class PodsUi(
     val noise: NoiseMode? = null,
     val convAware: Boolean? = null,
     val adaptiveLevel: Int = 50,
+    // 耳机端参数，收到回包后才更新；未确认前保持默认值
+    val eqOn: Boolean = false,
+    val eqLow: Int = 50,
+    val eqMid: Int = 50,
+    val eqHigh: Int = 50,
+    val clickHold: Int = 0,
+    val hearingProtect: Boolean = false,
+    val ppeCap: Int = 0,
+    val hrm: Boolean = false,
+    val assistAmp: Int = 50,
+    val assistTone: Int = 50,
+    val assistBalance: Int = 50,
     val meta: Meta? = null,
     val head: HeadSample? = null,
     val headUpdatedAtMs: Long? = null,
     val headTracking: Boolean = false,
+    /** 最近一帧 0x0017 的原始十六进制，用于校准字段映射。 */
+    val headRaw: String = "",
     val logs: List<String> = emptyList(),
     val ble: BleReading? = null,
+    /** Shizuku 通道状态，展示在诊断页。 */
+    val shizuku: String = "未检测",
+    /** 本次连接实际走的通道；transportDegraded 表示 Shizuku 掉线后仍在跑。 */
+    val transport: Transport = Transport.NONE,
+    val transportDegraded: Boolean = false,
     // 持久化设置
     val autoPause: Boolean = true,
     val pauseOnAnyRemoval: Boolean = false,
@@ -111,6 +130,43 @@ object PodsController {
 
     fun rename(name: String) {
         if (name.isNotBlank()) link?.send(Aap.rename(name.trim()))
+    }
+
+    /** 耳机端均衡器：低/中/高三段 0–100，state=2 表示启用。 */
+    fun setEq(on: Boolean, low: Int, mid: Int, high: Int) {
+        link?.send(AapCtl.customEq(on, low, mid, high))
+        PodsStore.update { it.copy(eqOn = on, eqLow = low, eqMid = mid, eqHigh = high) }
+        PodsStore.log("耳机端 EQ：${if (on) "开" else "关"} L$low M$mid H$high")
+    }
+
+    /** 长按柄动作。取值按 Apple 设置页顺序推断，回包会纠正。 */
+    fun setClickHold(index: Int) {
+        link?.send(AapCtl.pkt(AapCtl.CLICK_HOLD, index))
+        PodsStore.update { it.copy(clickHold = index) }
+        PodsStore.log("长按柄：${AapCtl.CLICK_HOLD_LABELS.getOrElse(index) { "未知($index)" }}")
+    }
+
+    fun setHearingProtect(on: Boolean) {
+        link?.send(AapCtl.onOff(AapCtl.PPE_TOGGLE, on))
+        PodsStore.update { it.copy(hearingProtect = on) }
+        PodsStore.log("听力保护：${if (on) "开" else "关"}")
+    }
+
+    fun setPpeCap(level: Int) {
+        link?.send(AapCtl.pkt(AapCtl.PPE_CAP, level))
+        PodsStore.update { it.copy(ppeCap = level) }
+    }
+
+    fun setHrm(on: Boolean) {
+        link?.send(AapCtl.onOff(AapCtl.HRM, on))
+        PodsStore.update { it.copy(hrm = on) }
+        PodsStore.log("心率传感：${if (on) "已请求开启，等待数据流" else "已请求关闭"}")
+    }
+
+    /** 耳机调节：增音 / 音调 / 平衡，各 0–100。 */
+    fun setAssist(amp: Int, tone: Int, balance: Int) {
+        link?.send(AapCtl.pkt(AapCtl.HEARING_ASSIST, amp, tone, balance, 0))
+        PodsStore.update { it.copy(assistAmp = amp, assistTone = tone, assistBalance = balance) }
     }
 
     fun headTracking(on: Boolean) {
