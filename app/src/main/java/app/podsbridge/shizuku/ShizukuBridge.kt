@@ -50,15 +50,28 @@ object ShizukuBridge {
         }.onFailure { onResult(false) }
     }
 
-    /** 阻塞执行一条 shell 命令，返回 stdout+stderr 合并结果。请勿在主线程调用。 */
+        /**
+     * 阻塞执行一条 shell 命令，返回 stdout+stderr 合并结果。
+     * Shizuku 13.1.5 把 newProcess 收成了 private，只能反射调用；
+     * 反射失败时返回 ERR 字符串，调用方按「授权失败」处理即可，不会崩。
+     */
     fun exec(cmd: String): String = try {
-        val p = Shizuku.newProcess(arrayOf("sh", "-c", cmd), null, null)
+        val cls = Class.forName("rikka.shizuku.Shizuku")
+        val m = cls.getDeclaredMethod(
+            "newProcess",
+            Array<String>::class.java,
+            Array<String>::class.java,
+            String::class.java
+        )
+        m.isAccessible = true
+        val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
         val out = p.inputStream.bufferedReader().use { it.readText() }
         p.waitFor(8, TimeUnit.SECONDS)
         out.trim()
     } catch (t: Throwable) {
         "ERR ${t.javaClass.simpleName}: ${t.message}"
     }
+
 
     /** 逐条静默授予运行时权限，返回授予失败的权限列表。 */
     fun grantRuntime(pkg: String, perms: List<String>): List<String> {
