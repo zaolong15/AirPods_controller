@@ -8,7 +8,7 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# 打 tag 时要创建 Release，需要写权限
+# 打 tag 时要创建 Release，需要写权限 
 permissions:
   contents: write
 
